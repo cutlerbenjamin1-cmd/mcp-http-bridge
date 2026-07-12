@@ -1,0 +1,7 @@
+# mcp-http-bridge dependencies. Tested with mcp 1.22, starlette 0.4x, uvicorn 0.3x on Python 3.12.
+mcp>=1.2.0
+starlette
+uvicorn
+
+# The target MCP server has its own requirements; install those too (for shell-0
+# that is just `mcp`, plus Node.js if you enable js_exec over HTTP).

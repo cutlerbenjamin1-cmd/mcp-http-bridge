@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# live tool filter (auto-generated per deployment; ship http_tools.example.json)
+http_tools.json
+
+# logs, editors, OS cruft
+*.log
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
