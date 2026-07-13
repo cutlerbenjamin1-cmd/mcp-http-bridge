@@ -43,6 +43,7 @@ import os
 import sys
 import json
 import asyncio
+import hmac
 import importlib
 from pathlib import Path
 from typing import Set
@@ -203,7 +204,7 @@ class _SecurityGate:
         }
         if MCP_BRIDGE_TOKEN:
             provided = headers.get("x-mcp-token") or _bearer_token(headers.get("authorization", ""))
-            if provided != MCP_BRIDGE_TOKEN:
+            if not hmac.compare_digest(provided.encode("utf-8"), MCP_BRIDGE_TOKEN.encode("utf-8")):
                 await _reject(send, 401, "missing or invalid bridge token")
                 return
         origin = headers.get("origin")
