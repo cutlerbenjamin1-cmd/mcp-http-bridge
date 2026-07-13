@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mcp-http-bridge"
+version = "0.1.0"
+description = "Serve any stdio MCP server (ToolRegistry convention) over streamable HTTP, with Origin validation and a filterable tool gateway."
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{ name = "cutlerbenjamin1-cmd" }]
+keywords = ["mcp", "model-context-protocol", "http", "bridge", "gateway"]
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Operating System :: OS Independent",
+]
+dependencies = [
+    "mcp>=1.2.0,<2",
+    "starlette",
+    "uvicorn",
+]
+
+[project.scripts]
+mcp-http-bridge = "bridge:run"
+
+[project.urls]
+Homepage = "https://github.com/cutlerbenjamin1-cmd/mcp-http-bridge"
+Repository = "https://github.com/cutlerbenjamin1-cmd/mcp-http-bridge"
+
+[tool.setuptools]
+py-modules = ["bridge"]

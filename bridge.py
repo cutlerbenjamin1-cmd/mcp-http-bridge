@@ -17,17 +17,26 @@ Usage:
     # then point your HTTP MCP client at http://127.0.0.1:8818/mcp
 
 Environment:
-    MCP_SERVER_MODULE  module to import for _TOOL_REGISTRY (default: server)
-    MCP_HOST           bind address (default: 127.0.0.1; 0.0.0.0 exposes on LAN)
-    MCP_PORT           port (default: 8818)
-    HTTP_TOOLS_CONFIG  path to the tool filter json (default: ./http_tools.json)
-    MCP_DEBUG          "true" for stderr debug logging
+    MCP_SERVER_MODULE   module to import for _TOOL_REGISTRY (default: server)
+    MCP_HOST            bind address (default: 127.0.0.1; 0.0.0.0 exposes on LAN)
+    MCP_PORT            port (default: 8818)
+    HTTP_TOOLS_CONFIG   path to the tool filter json (default: ./http_tools.json)
+    MCP_ALLOWED_ORIGINS comma-separated Origin allowlist for browser clients
+                        (default: empty = reject all cross-origin browser requests)
+    MCP_BRIDGE_TOKEN    optional shared secret required on every request via
+                        X-MCP-Token or Authorization: Bearer (default: unset)
+    MCP_DEBUG           "true" for stderr debug logging
 
-SECURITY: binding to 0.0.0.0 exposes whatever the filter enables to anyone who
-can reach the port. For a server like shell-0 that is remote code execution if
-you enable terminal/python_exec/js_exec, and arbitrary file access if you enable
-fs. Keep the filter tight, stay on 127.0.0.1 unless you really mean it, and put
-auth + TLS in front (a reverse proxy) before exposing anything powerful.
+SECURITY: even on 127.0.0.1 a browser page in any tab can POST to this port
+(the DNS-rebinding / CSRF class the MCP spec says local HTTP servers must defend
+against), so the bridge validates the Origin header: any request carrying an
+Origin not in MCP_ALLOWED_ORIGINS is rejected, and the allowlist is empty by
+default. Non-browser MCP clients send no Origin and are unaffected. The default
+tool filter also disables fs (arbitrary read/write == RCE) alongside the exec
+tools; opt in explicitly via http_tools.json. Set MCP_BRIDGE_TOKEN for a shared
+secret even on loopback. Binding to 0.0.0.0 exposes whatever the filter enables
+to anyone who can reach the port; stay on 127.0.0.1 unless you really mean it,
+and put auth + TLS (a reverse proxy) in front before exposing anything powerful.
 """
 
 import os
@@ -45,6 +54,8 @@ MCP_SERVER_MODULE = os.getenv("MCP_SERVER_MODULE", "server")
 MCP_HOST = os.getenv("MCP_HOST", "127.0.0.1")
 MCP_PORT = int(os.getenv("MCP_PORT", "8818"))
 HTTP_TOOLS_CONFIG = os.getenv("HTTP_TOOLS_CONFIG", str(Path.cwd() / "http_tools.json"))
+MCP_ALLOWED_ORIGINS = [o.strip() for o in os.getenv("MCP_ALLOWED_ORIGINS", "").split(",") if o.strip()]
+MCP_BRIDGE_TOKEN = os.getenv("MCP_BRIDGE_TOKEN", "").strip()
 DEBUG = os.getenv("MCP_DEBUG", "false").lower() == "true"
 
 
@@ -85,8 +96,13 @@ _sanitize_surrogates = getattr(_target, "_sanitize_surrogates", lambda obj: obj)
 # Auto-generated default disables anything that grants code execution or reaches
 # outside the box. Everything else defaults on. Edit http_tools.json to taste.
 _DANGEROUS_DEFAULT_OFF = {
+    # Code execution / process reach.
     "python_exec", "terminal", "js_exec", "shell", "exec",
     "procmem", "screen", "dumpfile",
+    # Arbitrary filesystem read/write/delete is RCE-equivalent (write a startup
+    # script, a shell rc, a git hook), so it is off by default too. Opt in via
+    # http_tools.json only behind Origin validation + a reverse proxy.
+    "fs",
 }
 
 
@@ -135,11 +151,66 @@ async def call_tool(name: str, args: dict):
     try:
         result = await _DISPATCH[name](**args)
     except Exception as e:
+        if DEBUG:
+            import traceback
+            log(traceback.format_exc())
         return [TextContent(type="text", text=json.dumps({"success": False, "error": str(e)}))]
     payload = result if isinstance(result, dict) else {"success": True, "result": result}
     payload = _truncate_output(payload, tool_name=name)
     payload = _sanitize_surrogates(payload)
     return [TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))]
+
+
+def _bearer_token(auth_header: str) -> str:
+    parts = auth_header.split(None, 1)
+    if len(parts) == 2 and parts[0].lower() == "bearer":
+        return parts[1].strip()
+    return ""
+
+
+async def _reject(send, status: int, message: str):
+    body = json.dumps({"success": False, "error": message}).encode("utf-8")
+    await send({
+        "type": "http.response.start",
+        "status": status,
+        "headers": [
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(body)).encode("ascii")),
+        ],
+    })
+    await send({"type": "http.response.body", "body": body})
+
+
+class _SecurityGate:
+    """ASGI gate run outermost: enforce the optional shared secret and validate
+    the Origin header against MCP_ALLOWED_ORIGINS. Browsers always attach Origin
+    on cross-origin / non-simple requests and cannot forge it, so rejecting
+    unknown origins blocks the DNS-rebinding / CSRF class the MCP spec warns
+    about. A request with no Origin header (a normal non-browser MCP client)
+    passes the origin check.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        headers = {
+            k.decode("latin-1").lower(): v.decode("latin-1")
+            for k, v in scope.get("headers", [])
+        }
+        if MCP_BRIDGE_TOKEN:
+            provided = headers.get("x-mcp-token") or _bearer_token(headers.get("authorization", ""))
+            if provided != MCP_BRIDGE_TOKEN:
+                await _reject(send, 401, "missing or invalid bridge token")
+                return
+        origin = headers.get("origin")
+        if origin is not None and origin not in MCP_ALLOWED_ORIGINS:
+            await _reject(send, 403, f"origin '{origin}' is not allowed (set MCP_ALLOWED_ORIGINS)")
+            return
+        await self.app(scope, receive, send)
 
 
 async def main():
@@ -155,6 +226,8 @@ async def main():
         f"[mcp-http-bridge] serving '{MCP_SERVER_MODULE}' at http://{MCP_HOST}:{MCP_PORT}/mcp\n"
         f"[mcp-http-bridge] enabled over HTTP: {sorted(_FILTER)}\n"
         f"[mcp-http-bridge] disabled over HTTP: {disabled}\n"
+        f"[mcp-http-bridge] allowed origins: {MCP_ALLOWED_ORIGINS or '(none - browser cross-origin rejected)'}\n"
+        f"[mcp-http-bridge] shared secret: {'on' if MCP_BRIDGE_TOKEN else 'off'}\n"
     )
     sys.stderr.flush()
 
@@ -166,20 +239,33 @@ async def main():
             yield
 
     app = Starlette(routes=[Mount("/mcp", app=session_manager.handle_request)], lifespan=lifespan)
-    app = CORSMiddleware(
-        app,
-        allow_origins=["*"],
-        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
-        allow_headers=["*"],
-        expose_headers=["Mcp-Session-Id"],
-    )
+
+    # CORS only for explicitly allowlisted browser origins. Empty allowlist =>
+    # no browser origin is granted CORS. Never wildcard - that is the hole.
+    if MCP_ALLOWED_ORIGINS:
+        app = CORSMiddleware(
+            app,
+            allow_origins=MCP_ALLOWED_ORIGINS,
+            allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+            allow_headers=["*"],
+            expose_headers=["Mcp-Session-Id"],
+        )
+
+    # Outermost: reject disallowed Origins and enforce the optional shared
+    # secret before anything reaches the MCP app.
+    app = _SecurityGate(app)
 
     config = uvicorn.Config(app, host=MCP_HOST, port=MCP_PORT, log_level="info")
     await uvicorn.Server(config).serve()
 
 
-if __name__ == "__main__":
+def run():
+    """Console-script entry point."""
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
         pass
+
+
+if __name__ == "__main__":
+    run()

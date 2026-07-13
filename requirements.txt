@@ -1,5 +1,5 @@
 # mcp-http-bridge dependencies. Tested with mcp 1.22, starlette 0.4x, uvicorn 0.3x on Python 3.12.
-mcp>=1.2.0
+mcp>=1.2.0,<2
 starlette
 uvicorn
 
